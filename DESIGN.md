@@ -1,0 +1,47 @@
+# FinTrack — Software Design Document
+
+All domain terminology in this document strictly follows [UBIQUITOUS_LANGUAGE.md](UBIQUITOUS_LANGUAGE.md).
+
+---
+
+## 1. Five Rules FinTrack Enforces
+
+1. **User Account Isolation Rule:** Every Transaction, Category, Master Budget Ceiling, Category Budget, Savings Goal, Subscription, and Notification belongs to exactly one User Account (`user_id`), and every protected read, update, or deletion strictly filters by `user_id == current_user.id` resolved from a verified HS256 Access Token (`backend/app/core/dependencies.py:17-45`, `backend/app/transactions/routes.py:36,129-132,179-182`, `backend/app/goals/routes.py:26-28,70-73`, `backend/app/budgets/routes.py:49-52`, `backend/app/subscriptions/routes.py:28`, `backend/app/notifications/routes.py:33-35`).
+2. **Positive Monetary & Binary Polarity Rule:** Every Transaction, Category Budget, Master Budget Ceiling, Savings Goal Target Amount, and Subscription must carry a strictly positive monetary amount (`> 0`) rounded to 2 decimal places (`round(..., 2)`), and every Transaction must have a binary Transaction Type of either `income` (Inflow) or `expense` (Outflow) (`backend/app/transactions/schemas.py:7-8`, `backend/app/transactions/routes.py:72-73`, `backend/app/budgets/schemas.py:8,15`, `backend/app/goals/schemas.py:8,23`, `backend/app/subscriptions/schemas.py:7`).
+3. **System Category Immutability & Unique Name Rule:** Eleven default System Categories (`is_system = True`) are automatically seeded across all User Accounts and cannot be modified or deleted by any user; a User Account may create, update, or delete only its own Custom Categories (`is_system = False`), and duplicate category names (case-insensitive) across System Categories and that user's Custom Categories are rejected (`backend/app/categories/routes.py:18-46,82-90,116-125,150-159`).
+4. **Unique Monthly Budget Allocation & Deduplicated Alert Rule:** A User Account may hold at most one Master Budget Ceiling (`category_name = NULL`) and one Category Budget per `(category_name, month_year)` Billing Period (`backend/app/budgets/models.py:21-23`, `backend/app/budgets/routes.py:118-143`); when an Outflow pushes spending to `>= 80%` (Near Ceiling) or `>= 100%` (Budget Exceeded) of a budget, FinTrack records a Notification deduplicated by title within a 24-hour window (`backend/app/notifications/services.py:10-42,84-93`), and Subscription renewals within `0–3` days emit a deduplicated warning (`backend/app/notifications/services.py:104-129`).
+5. **Goal Deposit Ledger Coupling & Milestone Rule:** Submitting a Goal Deposit atomically increments `SavingsGoal.current` on the server (`backend/app/goals/routes.py:93-96`), logs a corresponding Outflow Transaction in the user's ledger under `Investments & Dividends` (`frontend/src/pages/HomePage.jsx:609-634`), and emits a deduplicated `Goal Achieved` Notification when `current >= target` (`backend/app/notifications/services.py:95-102`).
+
+---
+
+## 2. Three Design Decisions
+
+### Decision 1: Resilient Email Transport Adapter (HTTPS Port 443 Primary + SMTP Fallback)
+- **Principle Applied:** **Dependency Inversion Principle (DIP) / Ports & Adapters Boundary** — keeps the Authentication router focused on User Account password reset tokens while isolating external mail transport mechanics.
+- **Where It Lives:** `backend/app/core/email.py:14-172` (invoked from `backend/app/accounts/routes.py:166`).
+- **What It Looked Like Before & Why We Changed It:** Password reset email configuration initially targeted standard SMTP (`smtp-relay.brevo.com` on port `587` in `backend/app/core/config.py:24-25`). On restricted campus networks (such as DA-IICT), outbound SMTP ports (`465`, `587`, `2525`) are firewall-blocked, causing reset requests to fail or hang. We refactored `send_password_reset_email` (`backend/app/core/email.py:93-172`) to attempt delivery over Brevo's HTTPS REST API on Port 443 first (`lines 97-118`), fall back sequentially through SMTP SSL/465 and STARTTLS/587/2525 (`lines 128-164`), reload `.env` dynamically (`line 25`), and always print the active Password Reset Token URL to stdout (`lines 40-44`) instead of crashing the HTTP request when offline.
+
+### Decision 2: Domain-Modular Backend Structure with Centralized Stateless Auth & Alert Services
+- **Principle Applied:** **Single Responsibility Principle (SRP)** & **Common Closure Principle (CCP)** — classes and routers that change for the same domain reason are co-located, while cross-cutting security and notification evaluation live in shared services.
+- **Where It Lives:** `backend/app/main.py:42-49`, `backend/app/core/dependencies.py:17-45`, `backend/app/notifications/services.py:10-131`, and `frontend/src/services/api.js:11-38`.
+- **What It Looked Like Before & Why We Changed It:** Instead of placing all SQLAlchemy models, Pydantic schemas, and JWT decoding checks in a monolithic file or duplicating token parsing in every endpoint, FinTrack partitions every Bounded Context (`accounts`, `transactions`, `categories`, `budgets`, `goals`, `subscriptions`, `notifications`) into separate `models.py`, `schemas.py`, and `routes.py` packages mounted in `backend/app/main.py:43-49`. Authentication extraction is isolated into one FastAPI dependency `get_current_user` (`backend/app/core/dependencies.py:17-45`) mirrored by Axios request/response interceptors in `frontend/src/services/api.js:11-38`. Likewise, threshold checks (`check_budget_triggers`, `check_goal_triggers`, `check_subscription_renewals`) were extracted into `backend/app/notifications/services.py:44-131` so route handlers trigger alerts without duplicating deduplication SQL.
+
+### Decision 3: Server-Side Category/Budget Persistence, Pagination, and Hook-Safe Dual-Mode State
+- **Principle Applied:** **Separation of Concerns / Explicit State Boundary** — separates persistent server-authoritative financial records from client Demo Session state while maintaining deterministic React hook evaluation order.
+- **Where It Lives:** `backend/app/categories/routes.py:32-70`, `backend/app/budgets/routes.py:21-176`, `backend/app/transactions/routes.py:27-28,57`, and `frontend/src/pages/HomePage.jsx:199-281`.
+- **What It Looked Like Before & Why We Changed It:** Early dashboard versions kept Categories and Monthly Budget limits solely inside hardcoded arrays (`TRANSACTION_CATEGORIES` at `HomePage.jsx:51-63`) and `localStorage` (`fintrack_profile_prefs` at `HomePage.jsx:384-396`), and loaded transactions without pagination. Moving Categories (`backend/app/categories/`) and Budget Upserts (`backend/app/budgets/routes.py:106-143`) to PostgreSQL/SQLite tied real User Accounts (`isRealUser` at `HomePage.jsx:199-204`) directly to database truth, while adding `limit`/`offset` pagination (`transactions/routes.py:27-28,57`). During that change, placing `useEffect` before `const [txOffset, setTxOffset] = useState(0)` triggered a JavaScript Temporal Dead Zone `ReferenceError` at runtime; moving pagination declarations (`HomePage.jsx:248-251`) above the transaction fetch effect (`HomePage.jsx:254-281`) resolved the crash while keeping `localStorage` strictly isolated to Demo Sessions.
+
+---
+
+## 3. Architectural Boundary
+
+- **Where Core Logic Stops & Outside World Begins:** **`backend/app/core/email.py:14-172` (`send_password_reset_email`)** *(and similarly the external OIDC token verifier `_verify_google_id_token` at `backend/app/accounts/routes.py:90-105`)*.
+- **How It Works:** In `backend/app/accounts/routes.py:151-168`, core IAM logic validates the User Account in PostgreSQL/SQLite, signs a 15-minute `Password Reset Token` (`line 165`), and immediately stops at the boundary call `send_password_reset_email(email_to=user.email, reset_token=reset_token)` (`line 166`). Inside `email.py`, FinTrack translates the domain token into external network payloads (`urllib.request` HTTPS POST to `api.brevo.com`, or `smtplib` sockets on ports `465`/`587`/`2525`) and traps all external HTTP/SMTP errors (`lines 119-125,142-143,163-164`).
+- **Dependency Protected From:** It protects core Authentication logic from **third-party email provider SDK lock-in, network timeouts, and campus firewall blocks on SMTP ports**, ensuring `/auth/forgot-password` remains responsive and deterministic even when external mail infrastructure fails.
+
+---
+
+## 4. AI Use
+
+- **Tools Used & Purpose:** Used Antigravity / Gemini coding assistants for scaffolding FastAPI CRUD routers and SQLAlchemy/Pydantic boilerplate (`categories`, `budgets`, `subscriptions`, `notifications`), drafting React + Tailwind CSS glassmorphic dashboard/modal UI components (`ReportModal.jsx`, `StatementPreviewModal.jsx`, `SubscriptionsManager.jsx`), diagnosing the React Temporal Dead Zone `txOffset` error in `HomePage.jsx`, and generating initial DDD documentation.
+- **One AI Suggestion Rejected & Why:** Early scaffolding suggestions relied solely on standard SMTP (`smtplib` on port `587`) for password reset emails and used a dummy ₹2,50,000 opening balance (`baseBalance`) across dashboard calculations. Both were rejected for production/authenticated behavior: standard SMTP fails behind campus firewalls (replaced by Brevo HTTPS Port 443 primary delivery in `backend/app/core/email.py:93-118`), and `baseBalance` was zeroed out whenever `isRealUser` is true (`frontend/src/pages/HomePage.jsx:484`) so authenticated User Accounts display exact ledger math rather than synthetic funds.
